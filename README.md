@@ -1,107 +1,69 @@
 # GoChain Gateway
 
-GoChain Gateway is a Go service that prepares ETH and ERC-20 transfers, relays signed transactions to an EVM network, and tracks their receipts in PostgreSQL. Your wallet signs the transaction. The gateway never needs your private key.
+An EVM transaction relay in Go for local Anvil and Ethereum Sepolia. It prepares transfers, accepts signed transactions, and uses PostgreSQL to keep track of each submission until the chain reports an outcome.
 
-**What happens when a withdrawal request times out?** A client can retry with the same signed bytes and request key. The gateway returns the original transaction record, even if the first HTTP response never reached the client.
+**What happens if a caller times out and retries a payment?** Run the demo to send the same signed transfer from 12 concurrent HTTP requests. It checks for one acceptance, eleven replays and exactly one balance change. It also exercises an ERC-20 transfer and a deliberately reverted transaction.
 
-The local demo sends **12 concurrent requests** for one transfer and checks that the recipient receives exactly **12,345 wei**.
+## Run the demo
 
-## Quick start
-
-From the repository root, use Go 1.25+, a C compiler for race tests, Make, curl, Docker, and Docker Compose v2 with support for `--wait`. The local stack uses ports `5432`, `8080`, and `8545`.
+Requirements include Go 1.25 or newer, a C compiler for race tests, Make, curl, Docker and Compose v2 with `--wait`. Start from the repository root with ports 5432, 8080 and 8545 free.
 
 ```sh
 make check
 make demo
 ```
 
-`make check` runs formatting checks, `go vet`, race-enabled unit tests, and a build. `make demo` starts the API, PostgreSQL 17, and a local Anvil chain, then runs the integration suite. No wallet, RPC provider account, or environment file is required.
+The local stack starts Postgres 17, Anvil with one-second blocks, and the API. No wallet, provider account or .env file is required. The tests generate temporary keys and install a small [Solidity fixture](tests/DemoToken.sol) on Anvil. Look for these results in the test output.
 
-| Scenario | What the tests verify |
+| Check | Expected observation |
 | --- | --- |
-| Concurrent retries | One request returns `202` and eleven return `200` |
-| Conflicting requests | Reusing a key for different signed bytes returns `409` |
-| ERC-20 transfer | The sender keeps 725 of 1,000 base units and the recipient receives 275 |
-| Reverted transfer | An attempted overspend leaves both token balances unchanged |
-| Worker interruption | A new worker recovers the job after its lease expires and stale updates fail |
-| Block notifications | Anvil delivers a new block header over WebSocket |
+| Concurrent POSTs | 1 × HTTP 202 and 11 × HTTP 200 |
+| Reused key with different bytes | HTTP 409 |
+| Native transfer | Recipient gains 12,345 wei |
+| Token transfer | 1,000 units split into 725 and 275 |
+| Overspend | Receipt reports a revert and balances stay unchanged |
+| Lost worker | A new lease recovers the payload and rejects the stale write |
+| WebSocket | A new block header arrives |
 
-## Try a transfer
-
-The demo leaves the stack running. To start it without running the tests, use `make up`.
-
-The following example uses Bash and [jq](https://jqlang.org/). The [local signing helper](cmd/sign-tx/main.go) creates a temporary account, funds it on Anvil, and signs a transfer. Run the whole example in one shell.
-
-```bash
-base=http://127.0.0.1:8080/v1
-curl -fsS "$base/chain" | jq
-
-raw=$(go run ./cmd/sign-tx -wei 12345)
-key="demo-$(date +%s)-$RANDOM"
-body=$(jq -nc --arg raw "$raw" '{raw_transaction: $raw}')
-
-submit() {
-  curl -fsS "$base/transactions" \
-    -H 'Content-Type: application/json' \
-    -H "Idempotency-Key: $key" \
-    -d "$body"
-}
-
-first=$(submit)
-hash=$(jq -er '.transaction.hash' <<< "$first")
-jq '{idempotent_replay, transaction}' <<< "$first"
-
-# Retry the same request and compare the hash.
-submit | jq '{idempotent_replay, hash: .transaction.hash}'
-
-# Repeat this lookup after a few blocks to see the receipt details.
-curl -fsS "$base/transactions/$hash" | jq '.transaction'
+```sh
+curl -fsS http://127.0.0.1:8080/v1/chain
+make integration  # repeat against the running stack
+make down         # removes the disposable stack and its database
 ```
 
-The first response reports `idempotent_replay: false`. The retry returns `true` with the same hash. A `202 Accepted` response means PostgreSQL saved the job. Check the transaction status to see whether it succeeded on-chain.
+Use `make up` to start without running tests. If the local chain resets, recreate the disposable database too. Production funds and mainnet are outside this project's scope.
 
-When finished, run `make down` to remove the local containers **and their database volumes**.
+## Try a signed transfer
 
-## How it works
+With the default local stack running, this helper creates a new Anvil-only account, funds it through the local development RPC and signs a transfer. It prints only the signed bytes.
+
+```sh
+raw=$(go run ./cmd/sign-tx -wei 12345)
+key="demo-$(date +%s)"
+curl -sS http://127.0.0.1:8080/v1/transactions \
+  -H 'Content-Type: application/json' -H "Idempotency-Key: $key" \
+  -d "{\"raw_transaction\":\"$raw\"}"
+```
+
+Repeat the curl command with the same variables, then use `GET /v1/transactions/{hash}` to follow the returned hash. A 202 means the database committed the job. The worker may still be waiting to broadcast it.
+
+## Design
 
 ```mermaid
 flowchart TD
-    Wallet[Wallet or signer] -->|Signed transaction| API[Go REST API]
-    API -->|Save or replay| DB[(PostgreSQL)]
-    Worker[Transaction worker] <-->|Claim jobs and save receipts| DB
-    Worker -->|Broadcast and check receipts| RPC[EVM JSON-RPC]
-    API -->|Read balances and estimate gas| RPC
-    Heads[WebSocket heads or timer] --> Worker
+  A[Wallet or local signer] -->|Signed bytes| B[Go REST API]
+  B -->|Insert or replay| C[(PostgreSQL)]
+  D[Worker] -->|Claim and save| C
+  D -->|Broadcast and verify receipts| E[HTTP RPC providers]
+  F[WebSocket heads or timer] --> D
+  B -->|Balances and estimates| E
 ```
 
-1. **Validate.** The API checks the signed envelope and chain ID, recovers the sender, and computes the transaction hash.
-2. **Persist.** PostgreSQL stores the signed payload and request key together. Each chain has unique constraints on both the key and hash.
-3. **Broadcast.** A worker claims a job with a time-limited lease. After an interruption, it checks whether the network already knows the hash before resending the same bytes.
-4. **Confirm.** The worker checks the receipt against the canonical block header and waits for the configured confirmation depth. Polling continues if WebSocket notifications stop.
+- [HTTP API](docs/API.md) covers transfer preparation, integer units, request keys and error responses.
+- [Architecture](docs/ARCHITECTURE.md) explains crash recovery, RPC fallback and confirmation boundaries.
+- [Security and Sepolia](docs/SECURITY.md) describes the testnet configuration and remaining limits.
+- [Testing](docs/TESTING.md) explains the integration suite and how to rebuild the token fixture.
 
-A transaction can progress from `queued` to `submitted` and `confirming`, then finish as `confirmed` or `reverted`. If the worker exhausts its broadcast attempts without locating the transaction, it records `unknown`. Reconcile the original hash and sender nonce before signing a replacement.
+The source is organized around [HTTP handlers](internal/api/server.go), [transaction processing](internal/service/transactions.go), [RPC access](internal/evm), and [persistence](internal/store/postgres.go). The schema is embedded in the binary. GitHub Actions runs the checks and the local demo on pushes and pull requests.
 
-## HTTP API
-
-| Method | Route | Purpose |
-| --- | --- | --- |
-| GET | `/healthz` | Check process liveness |
-| GET | `/v1/chain` | Check database and RPC connectivity, chain ID, and block height |
-| GET | `/v1/balances/{address}` | Read the native balance in wei |
-| GET | `/v1/balances/{address}?token={contract}` | Read an ERC-20 balance in base units |
-| POST | `/v1/transfers/prepare` | Estimate gas and prepare unsigned transfer parameters |
-| POST | `/v1/transactions` | Queue a signed transaction with an `Idempotency-Key` |
-| GET | `/v1/transactions/{hash}` | Read status, block details, and gas used |
-
-Use decimal strings for amounts in the smallest unit. The preparation endpoint reads the pending nonce without reserving it. Clients signing multiple transactions from one account must coordinate nonce allocation.
-
-## Networks and safeguards
-
-- **Anvil · 31337** — The default Compose stack binds to loopback and uses disposable development credentials. Keep it private.
-- **Sepolia · 11155111** — Run the API on the host with a dedicated database, a Sepolia RPC endpoint, and a bearer token. Follow the [Sepolia setup guide](docs/SECURITY.md). The integration suite targets Anvil only.
-
-This project is intended for development and testnet evaluation. The gateway can relay arbitrary signed contract calls. It does not enforce withdrawal limits or recipient policies, and it stops checking for reorganizations after the configured confirmation depth. It has not been audited for real-fund custody or settlement.
-
-## Documentation
-
-[API examples](docs/API.md) · [Architecture and recovery](docs/ARCHITECTURE.md) · [Testing without Docker](docs/TESTING.md) · [Security and Sepolia](docs/SECURITY.md) · [MIT license](LICENSE)
+[MIT license](LICENSE)

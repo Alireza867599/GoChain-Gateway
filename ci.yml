@@ -1,0 +1,19 @@
+name: Gateway checks
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: go mod verify && make check
+      - run: make demo
+      - if: failure()
+        run: docker compose logs api postgres
+      - if: always()
+        run: make down
